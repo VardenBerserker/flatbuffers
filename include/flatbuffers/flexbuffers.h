@@ -39,6 +39,44 @@ namespace flexbuffers {
 class Reference;
 class Map;
 
+// Safe Buffers (-Wunsafe-buffer-usage) notes for the reader side.
+//
+// The reader types below (Reference, Sized, String, Blob, Vector,
+// TypedVector, FixedTypedVector, Map) and the free functions Indirect and
+// GetRoot point into a buffer without knowing where that buffer ends: they
+// hold a data pointer plus the widths or element count of one value, and
+// reading trusts a buffer that was checked with flexbuffers::Verifier (or
+// produced by the Builder). Instead of raw pointer arithmetic spread over
+// every accessor, all of the reader's pointer movement goes through the
+// helpers in `reader_internal` below, which are the reader's only remaining
+// unsafe pointer arithmetic sites.
+//
+// These helpers do NOT add bounds checks and do not change behavior: each
+// computes exactly the address of the inline expression it replaced
+// (Retreat keeps the caller's integer type, since the public Indirect<T>
+// passes a T). Making the reader bounds-aware would require every reader
+// object to carry the end of its buffer, changing object layouts and the
+// result of reading unverified input; that is deliberately left out of this
+// change. The reader's calls to libc string/memory functions (strlen,
+// strcmp, memcpy, bsearch), which -Wunsafe-buffer-usage also reports, are
+// unchanged.
+namespace reader_internal {
+
+// Returns `p + n`. The caller guarantees the result stays within (or one
+// past the end of) the buffer `p` points into. `n` is unsigned by design:
+// moving backwards goes through Retreat.
+inline const uint8_t* Advance(const uint8_t* p, size_t n) { return p + n; }
+inline const char* Advance(const char* p, size_t n) { return p + n; }
+
+// Returns `p - n`, with `n` of the caller's integer type. The caller
+// guarantees the result stays within the buffer `p` points into.
+template <typename T>
+const uint8_t* Retreat(const uint8_t* p, T n) {
+  return p - n;
+}
+
+}  // namespace reader_internal
+
 // These are used in the lower 2 bits of a type field to determine the size of
 // the elements (and or size field) of the item pointed to (e.g. vector).
 enum BitWidth {
@@ -185,12 +223,12 @@ inline double ReadDouble(const uint8_t* data, uint8_t byte_width) {
 }
 
 inline const uint8_t* Indirect(const uint8_t* offset, uint8_t byte_width) {
-  return offset - ReadUInt64(offset, byte_width);
+  return reader_internal::Retreat(offset, ReadUInt64(offset, byte_width));
 }
 
 template <typename T>
 const uint8_t* Indirect(const uint8_t* offset) {
-  return offset - flatbuffers::ReadScalar<T>(offset);
+  return reader_internal::Retreat(offset, flatbuffers::ReadScalar<T>(offset));
 }
 
 inline BitWidth WidthU(uint64_t u) {
@@ -239,7 +277,8 @@ class Sized : public Object {
   size_t size() const { return size_; }
   // Access size stored in `byte_width_` bytes before data_ pointer.
   size_t read_size() const {
-    return static_cast<size_t>(ReadUInt64(data_ - byte_width_, byte_width_));
+    return static_cast<size_t>(
+        ReadUInt64(reader_internal::Retreat(data_, byte_width_), byte_width_));
   }
 
  protected:
@@ -272,7 +311,7 @@ class Blob : public Sized {
 
   static Blob EmptyBlob() {
     static const uint8_t empty_blob[] = {0 /*len*/};
-    return Blob(empty_blob + 1, 1);
+    return Blob(reader_internal::Advance(empty_blob, 1), 1);
   }
   bool IsTheEmptyBlob() const { return data_ == EmptyBlob().data_; }
   const uint8_t* data() const { return data_; }
@@ -286,7 +325,7 @@ class Vector : public Sized {
 
   static Vector EmptyVector() {
     static const uint8_t empty_vector[] = {0 /*len*/};
-    return Vector(empty_vector + 1, 1);
+    return Vector(reader_internal::Advance(empty_vector, 1), 1);
   }
   bool IsTheEmptyVector() const { return data_ == EmptyVector().data_; }
 };
@@ -300,7 +339,8 @@ class TypedVector : public Sized {
 
   static TypedVector EmptyTypedVector() {
     static const uint8_t empty_typed_vector[] = {0 /*len*/};
-    return TypedVector(empty_typed_vector + 1, 1, FBT_INT);
+    return TypedVector(reader_internal::Advance(empty_typed_vector, 1), 1,
+                       FBT_INT);
   }
   bool IsTheEmptyVector() const {
     return data_ == TypedVector::EmptyTypedVector().data_;
@@ -351,18 +391,20 @@ class Map : public Vector {
 
   TypedVector Keys() const {
     const size_t num_prefixed_fields = 3;
-    auto keys_offset = data_ - byte_width_ * num_prefixed_fields;
-    return TypedVector(Indirect(keys_offset, byte_width_),
-                       static_cast<uint8_t>(
-                           ReadUInt64(keys_offset + byte_width_, byte_width_)),
-                       FBT_KEY);
+    auto keys_offset =
+        reader_internal::Retreat(data_, byte_width_ * num_prefixed_fields);
+    return TypedVector(
+        Indirect(keys_offset, byte_width_),
+        static_cast<uint8_t>(ReadUInt64(
+            reader_internal::Advance(keys_offset, byte_width_), byte_width_)),
+        FBT_KEY);
   }
 
   static Map EmptyMap() {
     static const uint8_t empty_map[] = {
         0 /*keys_len*/, 0 /*keys_offset*/, 1 /*keys_width*/, 0 /*len*/
     };
-    return Map(empty_map + 4, 1);
+    return Map(reader_internal::Advance(empty_map, 4), 1);
   }
 
   bool IsTheEmptyMap() const { return data_ == EmptyMap().data_; }
@@ -639,7 +681,7 @@ class Reference {
           if (!flatbuffers::is_alpha(*p) && *p != '_') {
             kq = true;
           } else {
-            while (*++p) {
+            while (*(p = reader_internal::Advance(p, 1))) {
               if (!flatbuffers::is_alnum(*p) && *p != '_') {
                 kq = true;
                 break;
@@ -947,21 +989,23 @@ inline uint8_t NullPackedType() { return PackedType(BIT_WIDTH_8, FBT_NULL); }
 inline Reference Vector::operator[](size_t i) const {
   auto len = size();
   if (i >= len) return Reference(nullptr, 1, NullPackedType());
-  auto packed_type = (data_ + len * byte_width_)[i];
-  auto elem = data_ + i * byte_width_;
+  // The packed types follow the `len` elements.
+  auto packed_type = *reader_internal::Advance(
+      reader_internal::Advance(data_, len * byte_width_), i);
+  auto elem = reader_internal::Advance(data_, i * byte_width_);
   return Reference(elem, byte_width_, packed_type);
 }
 
 inline Reference TypedVector::operator[](size_t i) const {
   auto len = size();
   if (i >= len) return Reference(nullptr, 1, NullPackedType());
-  auto elem = data_ + i * byte_width_;
+  auto elem = reader_internal::Advance(data_, i * byte_width_);
   return Reference(elem, byte_width_, 1, type_);
 }
 
 inline Reference FixedTypedVector::operator[](size_t i) const {
   if (i >= len_) return Reference(nullptr, 1, NullPackedType());
-  auto elem = data_ + i * byte_width_;
+  auto elem = reader_internal::Advance(data_, i * byte_width_);
   return Reference(elem, byte_width_, 1, type_);
 }
 
@@ -1008,10 +1052,12 @@ inline Reference Map::operator[](const std::string& key) const {
 inline Reference GetRoot(const uint8_t* buffer, size_t size) {
   // See Finish() below for the serialization counterpart of this.
   // The root starts at the end of the buffer, so we parse backwards from there.
-  auto end = buffer + size;
-  auto byte_width = *--end;
-  auto packed_type = *--end;
-  end -= byte_width;  // The root data item.
+  auto end = reader_internal::Advance(buffer, size);
+  end = reader_internal::Retreat(end, 1);
+  auto byte_width = *end;
+  end = reader_internal::Retreat(end, 1);
+  auto packed_type = *end;
+  end = reader_internal::Retreat(end, byte_width);  // The root data item.
   return Reference(end, byte_width, packed_type);
 }
 

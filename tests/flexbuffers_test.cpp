@@ -370,8 +370,83 @@ void FlexBuffersVerifierSpanTest() {
   TEST_EQ(flexbuffers::VerifyBuffer(buf.data(), 2), false);
 }
 
+// Regression test for the reader-side Safe Buffers migration, where the
+// reader classes move pointers through flexbuffers::reader_internal::Advance
+// and Retreat instead of inline pointer arithmetic. Covers the migrated
+// sites: Indirect (both forms, the template one via map key lookup), Sized
+// size prefixes, Map::Keys, the three operator[] of the vector types, the
+// static empty objects, GetRoot and the key-quoting walk of ToString. Values
+// are golden, frozen from the pre-migration reader.
+void FlexBuffersReaderSpanTest() {
+  flexbuffers::Builder slb(512, flexbuffers::BUILDER_FLAG_SHARE_ALL);
+  slb.Map([&]() {
+    slb.String("name", "fenrir");
+    slb.IndirectInt("ii", -7);
+    slb.IndirectDouble("id", 0.1);  // Not float-representable: 64-bit.
+    int64_t f3[3] = { 1, 2, 3 };
+    slb.FixedTypedVector("f3", f3, 3);
+    slb.TypedVector("tv", [&]() {
+      slb.Int(10);
+      slb.Int(20);
+    });
+    slb.Vector("vec", [&]() {
+      slb.Map([&]() { slb.String("name", "fenrir"); });
+      slb.Blob("ab", 2);
+      slb.String(std::string(300, 'x'));  // 16-bit size prefix.
+    });
+    slb.Int("a b", 1);  // Not an identifier: quoted by ToString.
+  });
+  slb.Finish();
+  const auto &buf = slb.GetBuffer();
+  auto root = flexbuffers::GetRoot(buf);
+  auto m = root.AsMap();
+
+  auto keys = m.Keys();
+  auto vals = m.Values();
+  TEST_EQ(keys.size(), static_cast<size_t>(7));
+  for (size_t i = 0; i < keys.size(); i++) {
+    TEST_EQ(m[keys[i].AsKey()].GetType(), vals[i].GetType());
+    TEST_EQ(m[std::string(keys[i].AsKey())].AsUInt64(), vals[i].AsUInt64());
+  }
+  TEST_EQ(m["ii"].AsInt64(), -7);
+  TEST_EQ(m["id"].AsDouble(), 0.1);
+  TEST_EQ(m["f3"].AsFixedTypedVector()[2].AsInt64(), 3);
+  TEST_EQ(m["tv"].AsTypedVector()[1].AsInt64(), 20);
+  auto vec = m["vec"].AsVector();
+  TEST_EQ_STR(vec[0].AsMap()["name"].AsString().c_str(), "fenrir");
+  TEST_EQ(vec[1].AsBlob().size(), static_cast<size_t>(2));
+  TEST_EQ(vec[2].AsString().length(), static_cast<size_t>(300));
+
+  // Out of range and missing lookups are Null; the static empty objects
+  // keep their identity.
+  TEST_EQ(vec[3].IsNull(), true);
+  TEST_EQ(m["tv"].AsTypedVector()[2].IsNull(), true);
+  TEST_EQ(m["f3"].AsFixedTypedVector()[3].IsNull(), true);
+  TEST_EQ(m["missing"].IsNull(), true);
+  TEST_EQ(root.AsBlob().IsTheEmptyBlob(), true);
+  TEST_EQ(root.AsTypedVector().IsTheEmptyVector(), true);
+  TEST_EQ(m["name"].AsMap().IsTheEmptyMap(), true);
+  TEST_EQ(flexbuffers::Map::EmptyMap().Keys().size(), static_cast<size_t>(0));
+  TEST_EQ(flexbuffers::Vector::EmptyVector().size(), static_cast<size_t>(0));
+
+  const std::string golden =
+      "{ \"a b\": 1, f3: [ 1, 2, 3 ], id: 0.1, ii: -7, name: \"fenrir\", "
+      "tv: [ 10, 20 ], vec: [ { name: \"fenrir\" }, \"ab\", \"" +
+      std::string(300, 'x') + "\" ] }";
+  TEST_EQ_STR(root.ToString().c_str(), golden.c_str());
+
+  // Every single-byte mutation that still verifies is read back in full.
+  // The number of such mutations is frozen from the pre-migration code.
+  size_t verified = 0;
+  for (size_t i = 0; i < buf.size(); i++) {
+    std::vector<uint8_t> mut = buf;
+    mut[i] = static_cast<uint8_t>(mut[i] ^ 0xFF);
+    if (!flexbuffers::VerifyBuffer(mut.data(), mut.size())) continue;
+    verified++;
+    flexbuffers::GetRoot(mut).ToString();
+  }
+  TEST_EQ(verified, static_cast<size_t>(396));
+}
+
 }  // namespace tests
 }  // namespace flatbuffers
-
-
-
