@@ -8,6 +8,7 @@ void FlexBuffersTest();
 void FlexBuffersVerifierSpanTest();
 void FlexBuffersReaderSpanTest();
 void FlexBuffersBuilderSpanTest();
+void FlexBuffersLibcBoundsTest();
 void FlexBuffersReuseBugTest();
 void FlexBuffersFloatingPointTest();
 void FlexBuffersDeprecatedTest();

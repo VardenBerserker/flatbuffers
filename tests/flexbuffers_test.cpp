@@ -491,5 +491,44 @@ void FlexBuffersBuilderSpanTest() {
   TEST_EQ(slb.GetBuffer() == first, true);
 }
 
+// Regression test for the bounded replacements of libc calls in the
+// Builder and in Reference::MutateString: the string pool comparison
+// (formerly memcmp) must still tell apart strings that share a prefix or
+// contain a NUL, the key comparison (formerly strcmp) must still order
+// bytes as unsigned, and MutateString (formerly memcpy) must still write
+// the new contents in place. Values are golden, frozen from the
+// pre-migration code.
+void FlexBuffersLibcBoundsTest() {
+  flexbuffers::Builder slb(16, flexbuffers::BUILDER_FLAG_SHARE_ALL);
+  slb.Map([&]() {
+    slb.Int("\xc3\xa9", 1);
+    slb.Int("a", 2);
+    slb.Int("ab", 3);
+    slb.Vector("v", [&]() {
+      slb.String("ab", 2);
+      slb.String("ab\0c", 4);
+      slb.String("ab", 2);
+      slb.String("ab\0c", 4);
+      slb.String("a", 1);
+    });
+  });
+  slb.Finish();
+  std::vector<uint8_t> buf = slb.GetBuffer();
+  TEST_EQ(buf.size(), static_cast<size_t>(53));
+  auto m = flexbuffers::GetRoot(buf).AsMap();
+  TEST_EQ_STR(m.Keys()[0].AsKey(), "a");
+  TEST_EQ_STR(m.Keys()[3].AsKey(), "\xc3\xa9");
+  auto v = m["v"].AsVector();
+  TEST_EQ(v[1].AsString().length(), static_cast<size_t>(4));
+  TEST_EQ(v[0].AsString().c_str() == v[2].AsString().c_str(), true);
+  TEST_EQ(v[1].AsString().c_str() == v[3].AsString().c_str(), true);
+  TEST_EQ(v[0].AsString().c_str() == v[1].AsString().c_str(), false);
+
+  TEST_EQ(v[1].MutateString(std::string("xy\0z", 4)), true);
+  TEST_EQ(v[3].AsString().str() == std::string("xy\0z", 4), true);
+  TEST_EQ(v[0].MutateString("abc"), false);
+  TEST_EQ_STR(v[0].AsString().c_str(), "ab");
+}
+
 }  // namespace tests
 }  // namespace flatbuffers

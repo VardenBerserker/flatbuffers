@@ -1831,6 +1831,7 @@ int FlatBufferTests(const std::string& tests_data_path) {
   FlexBuffersVerifierSpanTest();
   FlexBuffersReaderSpanTest();
   FlexBuffersBuilderSpanTest();
+  FlexBuffersLibcBoundsTest();
   FlexBuffersReuseBugTest();
   FlexBuffersDeprecatedTest();
   UninitializedVectorTest();

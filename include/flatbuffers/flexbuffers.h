@@ -850,7 +850,7 @@ class Reference {
     // This is very strict, could allow shorter strings, but that creates
     // garbage.
     if (s.length() != len) return false;
-    memcpy(const_cast<char*>(s.c_str()), str, len);
+    std::copy_n(str, len, const_cast<char*>(s.c_str()));
     return true;
   }
   bool MutateString(const char* str) { return MutateString(str, strlen(str)); }
@@ -1329,11 +1329,8 @@ class Builder FLATBUFFERS_FINAL_CLASS {
     auto dict = reinterpret_cast<TwoValue*>(Advance(stack_.data(), start));
     std::sort(dict, Advance(dict, len),
               [&](const TwoValue& a, const TwoValue& b) -> bool {
-                auto as = reinterpret_cast<const char*>(
-                    &buf_[static_cast<size_t>(a.key.u_)]);
-                auto bs = reinterpret_cast<const char*>(
-                    &buf_[static_cast<size_t>(b.key.u_)]);
-                auto comp = strcmp(as, bs);
+                auto comp = CompareKeys(buf_, static_cast<size_t>(a.key.u_),
+                                        static_cast<size_t>(b.key.u_));
                 // We want to disallow duplicate keys, since this results in a
                 // map where values cannot be found.
                 // But we can't assert here (since we don't want to fail on
@@ -1860,6 +1857,19 @@ class Builder FLATBUFFERS_FINAL_CLASS {
     return p + n;
   }
 
+  // strcmp of the NUL-terminated keys stored at offsets `a` and `b` of
+  // `buf`, as indices into buf (unsigned bytes, like strcmp). Keys are
+  // always terminated inside buf, which the index bounds-checks in
+  // standard library hardening modes. Only the sign of the result is used.
+  static int CompareKeys(const std::vector<uint8_t>& buf, size_t a, size_t b) {
+    for (;; a++, b++) {
+      const uint8_t ca = buf[a];
+      const uint8_t cb = buf[b];
+      if (ca != cb) return ca < cb ? -1 : 1;
+      if (!ca) return 0;
+    }
+  }
+
   std::vector<uint8_t> buf_;
   std::vector<Value> stack_;
 
@@ -1873,9 +1883,7 @@ class Builder FLATBUFFERS_FINAL_CLASS {
   struct KeyOffsetCompare {
     explicit KeyOffsetCompare(const std::vector<uint8_t>& buf) : buf_(&buf) {}
     bool operator()(size_t a, size_t b) const {
-      auto stra = reinterpret_cast<const char*>(&(*buf_)[a]);
-      auto strb = reinterpret_cast<const char*>(&(*buf_)[b]);
-      return strcmp(stra, strb) < 0;
+      return CompareKeys(*buf_, a, b) < 0;
     }
     const std::vector<uint8_t>* buf_;
   };
@@ -1885,9 +1893,15 @@ class Builder FLATBUFFERS_FINAL_CLASS {
     explicit StringOffsetCompare(const std::vector<uint8_t>& buf)
         : buf_(&buf) {}
     bool operator()(const StringOffset& a, const StringOffset& b) const {
-      auto stra = &(*buf_)[a.first];
-      auto strb = &(*buf_)[b.first];
-      auto cr = memcmp(stra, strb, (std::min)(a.second, b.second) + 1);
+      // memcmp of the first min(len) + 1 bytes (the terminator included),
+      // as indices into buf_; both strings lie within buf_ by construction.
+      const size_t n = (std::min)(a.second, b.second) + 1;
+      int cr = 0;
+      for (size_t i = 0; i < n && !cr; i++) {
+        const uint8_t ca = (*buf_)[a.first + i];
+        const uint8_t cb = (*buf_)[b.first + i];
+        if (ca != cb) cr = ca < cb ? -1 : 1;
+      }
       return cr < 0 || (cr == 0 && a.second < b.second);
     }
     const std::vector<uint8_t>* buf_;

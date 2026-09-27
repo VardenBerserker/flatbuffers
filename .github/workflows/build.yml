@@ -37,6 +37,9 @@ jobs:
       run: make -j
     - name: test
       run: ./flattests
+    - name: flexbuffers unsafe buffer usage ratchet
+      if: matrix.cxx == 'clang++-18'
+      run: python3 scripts/check_flexbuffers_unsafe_buffers.py clang++-18
     - name: make flatc executable
       run: |
         chmod +x flatc
