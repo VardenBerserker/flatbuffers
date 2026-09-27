@@ -7,6 +7,7 @@ namespace tests {
 void FlexBuffersTest();
 void FlexBuffersVerifierSpanTest();
 void FlexBuffersReaderSpanTest();
+void FlexBuffersBuilderSpanTest();
 void FlexBuffersReuseBugTest();
 void FlexBuffersFloatingPointTest();
 void FlexBuffersDeprecatedTest();

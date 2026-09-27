@@ -1326,11 +1326,13 @@ class Builder FLATBUFFERS_FINAL_CLASS {
     // step automatically when appliccable, and encourage people to write in
     // sorted fashion.
     // std::sort is typically already a lot faster on sorted data though.
-    auto dict = reinterpret_cast<TwoValue*>(stack_.data() + start);
-    std::sort(dict, dict + len,
+    auto dict = reinterpret_cast<TwoValue*>(Advance(stack_.data(), start));
+    std::sort(dict, Advance(dict, len),
               [&](const TwoValue& a, const TwoValue& b) -> bool {
-                auto as = reinterpret_cast<const char*>(buf_.data() + a.key.u_);
-                auto bs = reinterpret_cast<const char*>(buf_.data() + b.key.u_);
+                auto as = reinterpret_cast<const char*>(
+                    &buf_[static_cast<size_t>(a.key.u_)]);
+                auto bs = reinterpret_cast<const char*>(
+                    &buf_[static_cast<size_t>(b.key.u_)]);
                 auto comp = strcmp(as, bs);
                 // We want to disallow duplicate keys, since this results in a
                 // map where values cannot be found.
@@ -1391,7 +1393,7 @@ class Builder FLATBUFFERS_FINAL_CLASS {
       ScalarVector(elems, len, false);
     } else {
       auto start = StartVector();
-      for (size_t i = 0; i < len; i++) Add(elems[i]);
+      for (size_t i = 0; i < len; i++) Add(*Advance(elems, i));
       EndVector(start, false, false);
     }
   }
@@ -1588,8 +1590,8 @@ class Builder FLATBUFFERS_FINAL_CLASS {
   }
 
   void WriteBytes(const void* val, size_t size) {
-    buf_.insert(buf_.end(), reinterpret_cast<const uint8_t*>(val),
-                reinterpret_cast<const uint8_t*>(val) + size);
+    auto bytes = reinterpret_cast<const uint8_t*>(val);
+    buf_.insert(buf_.end(), bytes, Advance(bytes, size));
   }
 
   template <typename T>
@@ -1776,7 +1778,7 @@ class Builder FLATBUFFERS_FINAL_CLASS {
     Align(bit_width);
     if (!fixed) Write<uint64_t>(len, byte_width);
     auto vloc = buf_.size();
-    for (size_t i = 0; i < len; i++) Write(elems[i], byte_width);
+    for (size_t i = 0; i < len; i++) Write(*Advance(elems, i), byte_width);
     stack_.push_back(Value(static_cast<uint64_t>(vloc),
                            ToTypedVector(vector_type, fixed ? len : 0),
                            bit_width));
@@ -1845,6 +1847,19 @@ class Builder FLATBUFFERS_FINAL_CLASS {
   Builder(const Builder&);
   Builder& operator=(const Builder&);
 
+  // Safe Buffers (-Wunsafe-buffer-usage): the Builder's only raw pointer
+  // arithmetic, for pointers that cannot be expressed as an index into a
+  // vector: the caller's element arrays, the raw bytes being written, and
+  // the key/value pairs sorted in place on stack_ (whose end may be one past
+  // the last element). Offsets into buf_ are taken as &buf_[offset] instead,
+  // which standard library hardening modes bounds-check. Returns `p + n`;
+  // the caller guarantees the result stays within (or one past the end of)
+  // the array `p` points into. No bounds check is added here.
+  template <typename T>
+  static T* Advance(T* p, size_t n) {
+    return p + n;
+  }
+
   std::vector<uint8_t> buf_;
   std::vector<Value> stack_;
 
@@ -1858,8 +1873,8 @@ class Builder FLATBUFFERS_FINAL_CLASS {
   struct KeyOffsetCompare {
     explicit KeyOffsetCompare(const std::vector<uint8_t>& buf) : buf_(&buf) {}
     bool operator()(size_t a, size_t b) const {
-      auto stra = reinterpret_cast<const char*>(buf_->data() + a);
-      auto strb = reinterpret_cast<const char*>(buf_->data() + b);
+      auto stra = reinterpret_cast<const char*>(&(*buf_)[a]);
+      auto strb = reinterpret_cast<const char*>(&(*buf_)[b]);
       return strcmp(stra, strb) < 0;
     }
     const std::vector<uint8_t>* buf_;
@@ -1870,8 +1885,8 @@ class Builder FLATBUFFERS_FINAL_CLASS {
     explicit StringOffsetCompare(const std::vector<uint8_t>& buf)
         : buf_(&buf) {}
     bool operator()(const StringOffset& a, const StringOffset& b) const {
-      auto stra = buf_->data() + a.first;
-      auto strb = buf_->data() + b.first;
+      auto stra = &(*buf_)[a.first];
+      auto strb = &(*buf_)[b.first];
       auto cr = memcmp(stra, strb, (std::min)(a.second, b.second) + 1);
       return cr < 0 || (cr == 0 && a.second < b.second);
     }

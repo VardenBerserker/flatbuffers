@@ -448,5 +448,48 @@ void FlexBuffersReaderSpanTest() {
   TEST_EQ(verified, static_cast<size_t>(396));
 }
 
+// Regression test for the Builder-side Safe Buffers migration: offsets into
+// the buffer are now taken as &buf_[offset] (key sort, key and string pools)
+// and the remaining pointer arithmetic goes through Builder::Advance. Uses
+// shared keys and strings with keys inserted out of order, then Clear() and
+// reuse of the same Builder. Values are golden, frozen from the
+// pre-migration Builder.
+void FlexBuffersBuilderSpanTest() {
+  flexbuffers::Builder slb(16, flexbuffers::BUILDER_FLAG_SHARE_ALL);
+  auto build = [&]() {
+    slb.Vector([&]() {
+      for (int i = 0; i < 3; i++) {
+        slb.Map([&]() {
+          slb.String("zeta", "shared");
+          slb.Int("alpha", i);
+          slb.String("mid", "shared");
+          slb.String("beta", "other");
+        });
+      }
+      slb.String("shared");
+      slb.Key("alpha");
+    });
+    slb.Finish();
+  };
+  build();
+  const std::vector<uint8_t> first = slb.GetBuffer();
+  TEST_EQ(slb.HasDuplicateKeys(), false);
+  TEST_EQ(flexbuffers::VerifyBuffer(first.data(), first.size()), true);
+  TEST_EQ(first.size(), static_cast<size_t>(97));
+  // Keys come out sorted, and repeated keys and strings are stored once.
+  const std::string map_str =
+      "beta: \"other\", mid: \"shared\", zeta: \"shared\" }";
+  const std::string golden = "[ { alpha: 0, " + map_str + ", { alpha: 1, " +
+                             map_str + ", { alpha: 2, " + map_str +
+                             ", \"shared\", alpha ]";
+  TEST_EQ_STR(flexbuffers::GetRoot(first).ToString().c_str(), golden.c_str());
+
+  // Clear() empties the buffer and both pools: rebuilding gives the same
+  // bytes.
+  slb.Clear();
+  build();
+  TEST_EQ(slb.GetBuffer() == first, true);
+}
+
 }  // namespace tests
 }  // namespace flatbuffers
